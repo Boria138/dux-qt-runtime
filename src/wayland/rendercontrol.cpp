@@ -802,6 +802,7 @@ void WaylandRenderControl::renderFrame() {
 	timer.start();
 	this->polishing = true;
 	const auto animating = qs::core::FrameAnimationDriver::frameStarted(window);
+	const auto tickSkipped = qs::core::FrameAnimationDriver::tickSkipped();
 	this->polishItems();
 	this->polishing = false;
 	stopEmptyTextViewportObservation(window);
@@ -857,6 +858,8 @@ void WaylandRenderControl::renderFrame() {
 	frame->screen = this->window()->screen();
 	++screenSync(frame->screen).drawing;
 	const auto acknowledge = std::exchange(this->damagePresented, false);
+	// Only the first frame after a commit ends a callback chain; retrying later ones would poll.
+	frame->retryTick = acknowledge && tickSkipped;
 	timer.restart();
 	this->renderThread->submit([this, frame, acknowledge] {
 		QElapsedTimer timer;
@@ -1106,6 +1109,11 @@ void WaylandRenderControl::completeFrame(const std::shared_ptr<Frame>& frame) {
 	const auto redraw = committed && frame->pendingDamage;
 	if (std::exchange(this->frameRequested, false) || redraw || animating) {
 		this->scheduleFrame();
+		return;
+	}
+
+	if (frame->retryTick && !frame->rendered && !frame->failed) {
+		qs::core::FrameAnimationDriver::retryTick();
 	}
 }
 

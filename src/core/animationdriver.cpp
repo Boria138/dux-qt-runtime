@@ -93,6 +93,16 @@ void FrameAnimationDriver::batchFrame(QWindow* window) {
 	if (DRIVER && DRIVER->isRunning()) DRIVER->batch.append(window);
 }
 
+bool FrameAnimationDriver::tickSkipped() {
+	return DRIVER && DRIVER->isRunning() && DRIVER->skipped;
+}
+
+void FrameAnimationDriver::retryTick() {
+	if (!DRIVER || !DRIVER->isRunning()) return;
+	DRIVER->clock.retry();
+	DRIVER->armFallback();
+}
+
 double FrameAnimationDriver::frameDelta(double frameTime) {
 	if (!DRIVER || !DRIVER->isRunning()) return frameTime;
 	const auto correction = static_cast<double>(DRIVER->offset - DRIVER->previousOffset) / 1e9;
@@ -149,6 +159,7 @@ FrameAnimationDriver::FrameAnimationDriver() {
 	);
 	QObject::connect(this, &QAnimationDriver::started, this, [this] {
 		this->clock.reset();
+		this->skipped = false;
 		this->startTime = this->timer.nsecsElapsed();
 		this->frameTime = this->startTime;
 		this->offset = 0;
@@ -203,7 +214,8 @@ void FrameAnimationDriver::advance() {
 	}
 	this->batch.clear();
 
-	if (this->clock.sample(now)) {
+	this->skipped = !this->clock.sample(now);
+	if (!this->skipped) {
 		// QUnifiedTimer skips a tick whose millisecond did not move, and a frame with nothing
 		// to draw commits no buffer, which ends the frame callback chain.
 		const auto next = this->startTime + (this->elapsed() + 1) * NS_PER_MS;

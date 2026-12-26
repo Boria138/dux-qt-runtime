@@ -163,6 +163,7 @@ private:
 		qint64 input = 0;
 		bool repaint = false;
 		bool animating = false;
+		bool retryTick = false;
 		bool rendered = false;
 		bool failed = false;
 		bool pendingDamage = false;

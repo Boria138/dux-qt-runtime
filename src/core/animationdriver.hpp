@@ -35,6 +35,9 @@ public:
 	static void cancelFrame(QWindow* window);
 	// Names a window whose frame starts with the next advance().
 	static void batchFrame(QWindow* window);
+	// Whether the last advance() left animations in place, its millisecond already sampled.
+	static bool tickSkipped();
+	static void retryTick();
 	static void framesDispatched();
 	// A FrameAnimation's frameTime, moved onto the display cadence the current tick was locked to.
 	static double frameDelta(double frameTime);
@@ -73,6 +76,7 @@ private:
 	qint64 frameTime = 0;
 	qint64 offset = 0;
 	qint64 previousOffset = 0;
+	bool skipped = false;
 };
 
 } // namespace qs::core
