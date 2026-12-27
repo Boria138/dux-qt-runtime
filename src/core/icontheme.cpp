@@ -10,7 +10,7 @@
 #include <qcoreevent.h>
 #include <qdeadlinetimer.h>
 #include <qdir.h>
-#include <qdiriterator.h>
+#include <qdirlisting.h>
 #include <qfile.h>
 #include <qfileinfo.h>
 #include <qhash.h>
@@ -22,6 +22,7 @@
 #include <qobjectdefs.h>
 #include <qstandardpaths.h>
 #include <qstring.h>
+#include <qstringbuilder.h>
 #include <qstringlist.h>
 #include <qstringview.h>
 #include <qtenvironmentvariables.h>
@@ -265,26 +266,52 @@ bool isSymbolicName(QStringView name) {
 	    || name.endsWith(u"-symbolic-ltr") || name.endsWith(u".symbolic");
 }
 
-void addFile(ScanResult& result, const QString& path, const DirectoryScores& scores) {
-	const auto separator = path.lastIndexOf('/') + 1;
-	const auto extension = path.lastIndexOf('.');
-	if (extension <= separator) return;
+// The icon a file holds, or nothing.
+QStringView iconName(QStringView file, const QStringList& suffixes) {
+	const auto extension = file.lastIndexOf(u'.');
+	if (extension <= 0 || !suffixes.contains(file.sliced(extension + 1))) return {};
 
-	const auto name = QStringView(path).sliced(separator, extension - separator);
-	if (!std::ranges::all_of(name, isNameChar)) return;
-
-	const auto key = name.toString();
-	// Plain svg wins ties: some callers only read plain svg.
-	auto score = scores.raster;
-	if (path.endsWith(".svg")) score = scores.vector + SVG_SCORE + PLAIN_SVG_SCORE;
-	else if (path.endsWith(".svgz")) score = scores.vector + SVG_SCORE;
-	else if (scores.preferredPng && path.endsWith(".png") && !isSymbolicName(name))
-		score += PREFERRED_PNG_SCORE;
-	if (score <= result.scores.value(key, -1)) return;
-
-	result.scores.insert(key, score);
-	result.files.insert(key, path);
+	const auto name = file.first(extension);
+	return std::ranges::all_of(name, isNameChar) ? name : QStringView();
 }
+
+qint64 fileScore(QStringView file, QStringView icon, const DirectoryScores& scores) {
+	// Plain svg wins ties: some callers only read plain svg.
+	if (file.endsWith(u".svg")) return scores.vector + SVG_SCORE + PLAIN_SVG_SCORE;
+	if (file.endsWith(u".svgz")) return scores.vector + SVG_SCORE;
+	if (scores.preferredPng && file.endsWith(u".png") && !isSymbolicName(icon))
+		return scores.raster + PREFERRED_PNG_SCORE;
+	return scores.raster;
+}
+
+// The icons and folders in a directory. The names share one string: a theme can have 90,000, and
+// freeing that many small ones leaves holes the heap can't return.
+struct Listing {
+	struct Entry {
+		qsizetype start = 0;
+		qint32 size = 0;
+		// Zero for a folder.
+		qint32 iconSize = 0;
+		bool linked = false;
+	};
+
+	QString names;
+	QList<Entry> entries;
+
+	void add(QStringView name, qsizetype iconSize, bool linked) {
+		this->entries.append({
+		    .start = this->names.size(),
+		    .size = static_cast<qint32>(name.size()),
+		    .iconSize = static_cast<qint32>(iconSize),
+		    .linked = linked,
+		});
+		this->names.append(name);
+	}
+
+	[[nodiscard]] QStringView name(const Entry& entry) const {
+		return QStringView(this->names).sliced(entry.start, entry.size);
+	}
+};
 
 // Walks directories much like find -L does: links are followed, so a directory is scanned under
 // the paths that reach it, up to a limit, and one that contains itself is skipped.
@@ -298,10 +325,13 @@ struct Scan {
 	ScanResult result;
 	QStringList ancestors;
 	QHash<QString, int> linkWalks;
+	// By canonical path. Themes link whole folders, so many are walked more than once.
+	QHash<QString, Listing> listings;
 	qsizetype rootEnd = 0;
 
 	void root(const QString& path, const QStringList& suffixes, bool recursive) {
 		this->linkWalks.clear();
+		this->listings.clear();
 		this->rootEnd = path.size();
 		this->directory(path, suffixes, recursive, false);
 	}
@@ -314,22 +344,69 @@ struct Scan {
 		this->ancestors.append(canonical);
 
 		const auto scores = directoryScores(path + '/', this->rootEnd, this->dirs);
-		const auto filters = QDir::Dirs | QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot;
-		auto iter = QDirIterator(path, filters);
+		auto listing = this->listings.constFind(canonical);
+		if (listing == this->listings.constEnd()) {
+			listing = this->listings.insert(canonical, this->list(path, suffixes));
+		}
+		// A copy: the folders below add their own listings.
+		const auto listed = *listing;
 
-		while (iter.hasNext() && !this->cancelled) {
-			const auto entry = iter.next();
-			const auto info = iter.fileInfo();
-
-			if (info.isDir()) {
-				if (recursive) this->directory(entry, suffixes, recursive, info.isSymLink());
-				continue;
-			}
-
-			if (suffixes.contains(info.suffix())) addFile(this->result, entry, scores);
+		for (const auto& entry: listed.entries) {
+			if (this->cancelled) break;
+			const auto name = listed.name(entry);
+			if (entry.iconSize > 0 && !this->addFile(path, name, entry, scores)) continue;
+			if (recursive) this->directory(path % u'/' % name, suffixes, recursive, entry.linked);
 		}
 
 		this->ancestors.removeLast();
+	}
+
+	// Most file systems tell the type along with the name, so only a link costs a stat. One named
+	// like an icon is left to addFile(), which often needs none.
+	Listing list(const QString& path, const QStringList& suffixes) {
+		auto listing = Listing();
+
+		for (const auto& entry: QDirListing(path, QDirListing::IteratorFlag::IncludeHidden)) {
+			if (this->cancelled) break;
+			const auto name = entry.fileName();
+			const auto linked = entry.isSymLink();
+			const auto iconSize = iconName(name, suffixes).size();
+
+			if (iconSize > 0 && (linked || entry.isFile())) {
+				listing.add(name, iconSize, linked);
+			} else if (entry.isDir()) {
+				listing.add(name, 0, linked);
+			}
+		}
+
+		return listing;
+	}
+
+	// Keeps the file if it beats the ones seen for its icon. Returns true if it was a link to a folder.
+	// One that wouldn't beat them is not looked at, so a folder behind it is skipped.
+	bool addFile(
+	    const QString& directory,
+	    QStringView file,
+	    const Listing::Entry& entry,
+	    const DirectoryScores& scores
+	) {
+		const auto icon = file.first(entry.iconSize);
+		const auto score = fileScore(file, icon, scores);
+		const auto known = QString::fromRawData(icon.data(), icon.size());
+		if (score <= this->result.scores.value(known, -1)) return false;
+
+		const auto path = QString(directory % u'/' % file);
+
+		if (entry.linked) {
+			const auto target = QFileInfo(path);
+			if (target.isDir()) return true;
+			if (!target.exists()) return false;
+		}
+
+		const auto key = icon.toString();
+		this->result.scores.insert(key, score);
+		this->result.files.insert(key, path);
+		return false;
 	}
 };
 } // namespace
