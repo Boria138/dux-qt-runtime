@@ -13,5 +13,5 @@ qs_test(lazyloader lazyloader.cpp)
 qs_test(region region.cpp)
 qs_test(toolsupport toolsupport.cpp)
 qs_test(icontheme icontheme.cpp)
-# Exercise the icon provider at a device pixel ratio above 1.
-set_tests_properties(icontheme PROPERTIES ENVIRONMENT QT_SCALE_FACTOR=2)
+# Exercise the icon provider at a device pixel ratio above 1, and without the desktop's own icon engine.
+set_tests_properties(icontheme PROPERTIES ENVIRONMENT "QT_SCALE_FACTOR=2;QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=")

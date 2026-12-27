@@ -265,6 +265,8 @@ public:
 	static const QStringList& desktopPaths();
 
 signals:
+	// Sent after every scan, before any entry changes and bindings look for its icon.
+	void aboutToUpdate();
 	void applicationsChanged();
 
 private slots:

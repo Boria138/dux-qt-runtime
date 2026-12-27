@@ -2,24 +2,32 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <utility>
 
+#include <private/qguiapplication_p.h>
+#include <private/qiconloader_p.h>
 #include <qchar.h>
 #include <qcontainerfwd.h>
 #include <qcoreapplication.h>
 #include <qcoreevent.h>
+#include <qdatetime.h>
 #include <qdeadlinetimer.h>
 #include <qdir.h>
+#include <qdiriterator.h>
 #include <qdirlisting.h>
-#include <qfile.h>
 #include <qfileinfo.h>
 #include <qhash.h>
 #include <qicon.h>
+#include <qiconengine.h>
+#include <qlist.h>
 #include <qlogging.h>
 #include <qloggingcategory.h>
 #include <qnamespace.h>
 #include <qobject.h>
 #include <qobjectdefs.h>
+#include <qpa/qplatformtheme.h>
+#include <qsettings.h>
 #include <qstandardpaths.h>
 #include <qstring.h>
 #include <qstringbuilder.h>
@@ -28,6 +36,7 @@
 #include <qtenvironmentvariables.h>
 #include <qthreadpool.h>
 #include <qtimer.h>
+#include <qtimezone.h>
 #include <qtmetamacros.h>
 #include <qtypes.h>
 
@@ -72,29 +81,22 @@ struct ScanResult {
 	QHash<QString, qint64> scores;
 };
 
+// Read the way Qt does: a name can hold spaces, and only the [Icon Theme] section counts.
 QStringList inheritedThemes(const QString& indexPath) {
-	auto file = QFile(indexPath);
-	if (!file.open(QFile::ReadOnly)) return {};
-
-	while (!file.atEnd()) {
-		const auto line = QString::fromUtf8(file.readLine());
-		if (!line.startsWith("Inherits=")) continue;
-		return line.sliced(9).trimmed().remove('"').replace(',', ' ').split(' ', Qt::SkipEmptyParts);
-	}
-
-	return {};
+	const auto index = QSettings(indexPath, QSettings::IniFormat);
+	return index.value("Icon Theme/Inherits").toStringList();
 }
 
 bool isThemeName(const QString& name) {
 	return !name.isEmpty() && name != "." && name != ".." && !name.contains('/');
 }
 
-QStringList searchDirs(const QString& theme, const QStringList& baseDirs) {
+// Where the themes, the ones they inherit and hicolor can be, whether or not they are there.
+QStringList themeDirs(QStringList queue, const QStringList& baseDirs) {
 	auto themes = QStringList();
-	auto queue = QStringList(theme);
 
-	while (!queue.isEmpty()) {
-		const auto current = queue.takeFirst();
+	while (!queue.isEmpty() || !themes.contains("hicolor")) {
+		const auto current = queue.isEmpty() ? QString("hicolor") : queue.takeFirst().trimmed();
 		if (!isThemeName(current) || themes.contains(current)) continue;
 		themes.append(current);
 
@@ -106,14 +108,9 @@ QStringList searchDirs(const QString& theme, const QStringList& baseDirs) {
 		}
 	}
 
-	if (!themes.contains("hicolor")) themes.append("hicolor");
-
 	auto dirs = QStringList();
 	for (const auto& name: std::as_const(themes)) {
-		for (const auto& base: baseDirs) {
-			const auto dir = base + '/' + name;
-			if (QFileInfo(dir).isDir()) dirs.append(dir);
-		}
+		for (const auto& base: baseDirs) dirs.append(QDir::cleanPath(base + '/' + name));
 	}
 
 	return dirs;
@@ -140,7 +137,10 @@ ScanDirs scanDirs(const QString& theme) {
 
 	baseDirs.removeDuplicates();
 	looseDirs.removeDuplicates();
-	return {.search = searchDirs(theme, baseDirs), .loose = looseDirs};
+
+	auto search = themeDirs({theme}, baseDirs);
+	search.removeIf([](const QString& dir) { return !QFileInfo(dir).isDir(); });
+	return {.search = search, .loose = looseDirs};
 }
 
 qsizetype skipDigits(QStringView text, qsizetype from) {
@@ -409,16 +409,72 @@ struct Scan {
 		return false;
 	}
 };
+
+// The time of the last change, which no tool can set back, unlike the time of modification. The
+// same value every time for a folder that does not exist.
+qint64 changedTime(const QString& path) {
+	return QFileInfo(path).metadataChangeTime(QTimeZone::UTC).toMSecsSinceEpoch();
+}
+
+// Qt's search paths come from the platform theme, and can name compiled in icons.
+bool scansAll(const ScanDirs& dirs, const QStringList& paths) {
+	return std::ranges::all_of(paths, [&](const QString& path) {
+		return dirs.search.contains(path) || dirs.loose.contains(path) || !QFileInfo(path).isDir();
+	});
+}
+
+// Applications may add icons to the user's hicolor without touching the theme's own folder, as
+// package managers do.
+QStringList userIconFolders() {
+	auto folders = QStringList();
+
+	const auto dataHome = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+	const auto userThemes = {QDir::homePath() + "/.icons/hicolor", dataHome + "/icons/hicolor"};
+	for (const auto& theme: userThemes) {
+		auto iter =
+		    QDirIterator(theme, QDir::Dirs | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+		while (iter.hasNext()) folders.append(iter.next());
+	}
+
+	return folders;
+}
+
+// Whether Qt takes theme icons from the theme's folders and nowhere else. The platform theme may
+// have its own icon engine, as KDE's does.
+bool usesThemeFolders(const QString& icon) {
+	static const auto isLoader = [&] {
+		const auto* platform = QGuiApplicationPrivate::platformTheme();
+		if (!platform) return false;
+		const auto engine = std::unique_ptr<QIconEngine>(platform->createIconEngine(icon));
+		return engine && engine->key() == "QIconLoaderEngine";
+	}();
+
+	// A theme that is an icon font or an engine plugin has no valid XDG theme of its name.
+	return isLoader && QIconLoader::instance()->theme().isValid();
+}
 } // namespace
 
 IconThemeScanner::IconThemeScanner(IconThemeIndex* index, QString theme)
     : index(index)
-    , theme(std::move(theme)) {
+    , theme(std::move(theme))
+    , themePaths(QIcon::themeSearchPaths())
+    , loosePaths(QIcon::fallbackSearchPaths())
+    , fallbackTheme(index->fallbackTheme) {
 	this->setAutoDelete(true);
 }
 
 void IconThemeScanner::run() {
 	const auto dirs = scanDirs(this->theme);
+
+	// Before the scan, so a change during it is noticed.
+	auto folders = IconThemeIndex::FolderTimes();
+	auto paths = themeDirs({this->theme, this->fallbackTheme}, this->themePaths);
+	for (const auto& path: this->loosePaths) paths.append(QDir::cleanPath(path));
+
+	if (scansAll(dirs, paths)) {
+		for (const auto& path: paths + userIconFolders()) folders.emplaceBack(path, changedTime(path));
+	}
+
 	auto scan = Scan(dirs, this->index->scanCancelled);
 
 	for (const auto& dir: dirs.search) scan.root(dir, {"svg", "svgz", "png"}, true);
@@ -426,8 +482,11 @@ void IconThemeScanner::run() {
 
 	QMetaObject::invokeMethod(
 	    this->index,
-	    [index = this->index, theme = this->theme, files = std::move(scan.result.files)]() mutable {
-		    index->onScanCompleted(theme, std::move(files));
+	    [index = this->index,
+	     theme = this->theme,
+	     files = std::move(scan.result.files),
+	     folders = std::move(folders)]() mutable {
+		    index->onScanCompleted(theme, std::move(files), std::move(folders));
 	    },
 	    Qt::QueuedConnection
 	);
@@ -521,7 +580,7 @@ void IconThemeIndex::index(const QString& theme) {
 
 		QObject::connect(
 		    DesktopEntryManager::instance(),
-		    &DesktopEntryManager::applicationsChanged,
+		    &DesktopEntryManager::aboutToUpdate,
 		    this,
 		    &IconThemeIndex::onApplicationsChanged
 		);
@@ -550,17 +609,27 @@ void IconThemeIndex::scan() {
 	this->scanInProgress = true;
 	this->scanQueued = false;
 	this->scanCancelled = false;
+	this->fallbackTheme = QIcon::fallbackThemeName();
 	auto* scanner = new IconThemeScanner(this, this->indexedTheme);
 	QThreadPool::globalInstance()->start(scanner);
 }
 
-void IconThemeIndex::onScanCompleted(const QString& theme, QHash<QString, QString> files) {
+void IconThemeIndex::onScanCompleted(
+    const QString& theme,
+    QHash<QString, QString> files,
+    FolderTimes folders
+) {
 	this->scanInProgress = false;
 
 	// A cancelled scan is partial, even if its theme was set again since. It left scanQueued set.
 	const auto current = !this->scanCancelled && theme == this->indexedTheme;
 	const auto changed = this->mRevision == 0 || files != this->files;
 	if (current && !changed) this->unchangedUntil = QDeadlineTimer(UNCHANGED_RESCAN_DELAY);
+
+	if (current) {
+		this->folders = std::move(folders);
+		this->checkedCurrent = false;
+	}
 
 	if (current && changed) {
 		qCDebug(logIconTheme) << "Indexed" << files.size() << "icons of" << theme;
@@ -570,4 +639,39 @@ void IconThemeIndex::onScanCompleted(const QString& theme, QHash<QString, QStrin
 	}
 
 	if (this->scanQueued) this->scan();
+}
+
+bool IconThemeIndex::rulesOut(const QString& icon) {
+	if (this->mRevision == 0 || this->scanInProgress || this->rescanTimer.isActive()) return false;
+	if (this->folders.isEmpty() || this->indexedTheme != QIcon::themeName()) return false;
+	// The index leaves out names with other characters, and Qt reads a name with a slash as a path.
+	if (icon.isEmpty() || !std::ranges::all_of(icon, isNameChar)) return false;
+
+	// Qt draws "a-b-c" with the icon of "a-b" or "a" if it has to.
+	auto name = icon;
+	while (!name.isEmpty()) {
+		if (this->files.contains(name)) return false;
+		name.truncate(std::max<qsizetype>(name.lastIndexOf('-'), 0));
+	}
+
+	if (!usesThemeFolders(icon)) return false;
+	if (this->isCurrent()) return true;
+
+	this->onApplicationsChanged();
+	return false;
+}
+
+// Checked once per pass of the event loop: a list of icons is looked up in one go.
+bool IconThemeIndex::isCurrent() {
+	if (this->checkedCurrent) return true;
+	if (this->fallbackTheme != QIcon::fallbackThemeName()) return false;
+
+	const auto unchanged = [](const auto& folder) {
+		return changedTime(folder.first) == folder.second;
+	};
+	if (!std::ranges::all_of(this->folders, unchanged)) return false;
+
+	this->checkedCurrent = true;
+	QMetaObject::invokeMethod(this, [this] { this->checkedCurrent = false; }, Qt::QueuedConnection);
+	return true;
 }

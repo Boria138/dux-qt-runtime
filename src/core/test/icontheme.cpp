@@ -1,4 +1,5 @@
 #include "icontheme.hpp"
+#include <filesystem>
 
 #include <qbytearray.h>
 #include <qcolor.h>
@@ -11,6 +12,8 @@
 #include <qguiapplication.h>
 #include <qicon.h>
 #include <qimage.h>
+#include <qlist.h>
+#include <qnamespace.h>
 #include <qobject.h>
 #include <qsignalspy.h>
 #include <qsize.h>
@@ -23,8 +26,10 @@
 #include <qthreadpool.h>
 #include <qwindow.h>
 
+#include "../desktopentry.hpp"
 #include "../iconimageprovider.hpp"
 #include "../icontheme.hpp"
+#include "../model.hpp"
 
 namespace {
 bool writeFile(const QString& path, const QByteArray& data) {
@@ -62,6 +67,7 @@ QString TestIconTheme::folderOf(const QString& theme) const {
 void TestIconTheme::initTestCase() {
 	QVERIFY(this->data.isValid());
 	this->themeSearchPaths = QIcon::themeSearchPaths();
+	this->looseSearchPaths = QIcon::fallbackSearchPaths();
 
 	for (const auto* theme: {"qs-test-a", "qs-test-b"}) {
 		const auto dir = this->data.filePath(QString("icons/") + theme);
@@ -78,7 +84,10 @@ void TestIconTheme::initTestCase() {
 	qputenv("XDG_DATA_DIRS", dataDirs.join(QDir::listSeparator()).toUtf8());
 }
 
-void TestIconTheme::cleanup() { QIcon::setThemeSearchPaths(this->themeSearchPaths); }
+void TestIconTheme::cleanup() {
+	QIcon::setThemeSearchPaths(this->themeSearchPaths);
+	QIcon::setFallbackSearchPaths(this->looseSearchPaths);
+}
 
 void TestIconTheme::parsesRequests_data() {
 	QTest::addColumn<QString>("id");
@@ -669,6 +678,132 @@ void TestIconTheme::keepsColorOfFiles() {
 		const auto image = provider.requestPixmap(id + color, &size, {32, 32}).toImage();
 		QCOMPARE(image.pixelColor(8, 8), QColor(0x444444));
 	}
+}
+
+// A theme with one icon, one from a theme it inherits, and one in the user's hicolor.
+void TestIconTheme::rescan() {
+	auto* index = IconThemeIndex::instance();
+	index->rescanTimer.stop();
+	index->scan();
+	QVERIFY(QTest::qWaitFor([&] { return !index->scanInProgress && !index->scanQueued; }));
+}
+
+void TestIconTheme::indexLookupTheme() const {
+	const auto icons = this->data.filePath("icons/");
+	const auto user = this->data.filePath("home/icons/");
+
+	const auto addTheme = [](const QString& dir, const QByteArray& parents, const QString& icon) {
+		const auto index = "[Icon Theme]\nInherits = " + parents
+		                 + "\nDirectories=scalable/apps\n[scalable/apps]\nSize=48\nType=Scalable\n";
+		QVERIFY(QDir().mkpath(dir + "/scalable/apps"));
+		QVERIFY(writeFile(dir + "/index.theme", index));
+		QVERIFY(writeFile(dir + "/scalable/apps/" + icon + ".svg", textSvg()));
+	};
+
+	addTheme(icons + "qs-test-lookup", "QS Test Parent, hicolor", "qs-test-own");
+	addTheme(icons + "QS Test Parent", "hicolor", "qs-test-borrowed");
+	addTheme(user + "hicolor", "qs-test-base", "qs-test-user");
+	addTheme(icons + "qs-test-base", "", "qs-test-basic");
+
+	QIcon::setThemeSearchPaths({user, icons});
+	QIcon::setFallbackSearchPaths({this->data.filePath("pixmaps")});
+
+	IconThemeIndex::instance()->setTheme("qs-test-lookup");
+	TestIconTheme::rescan();
+	// Qt loads the theme with the first icon.
+	QVERIFY(!QIcon::fromTheme("qs-test-own").isNull());
+}
+
+void TestIconTheme::rulesOutMissingIcons_data() {
+	QTest::addColumn<QString>("icon");
+	QTest::addColumn<bool>("ruledOut");
+
+	QTest::newRow("missing") << "org.example.missing" << true;
+	QTest::newRow("missing with dashes") << "org-example-missing" << true;
+	QTest::newRow("own") << "qs-test-own" << false;
+	QTest::newRow("drawn by a shorter name") << "qs-test-own-missing-symbolic" << false;
+	QTest::newRow("inherited") << "qs-test-borrowed" << false;
+	QTest::newRow("in hicolor") << "qs-test-user" << false;
+	QTest::newRow("inherited by hicolor") << "qs-test-basic" << false;
+	QTest::newRow("path") << this->data.filePath("icons/qs-test-lookup/scalable/apps/qs-test-own.svg")
+	                      << false;
+	QTest::newRow("name the index leaves out") << "not indexed" << false;
+	QTest::newRow("empty") << "" << false;
+}
+
+void TestIconTheme::rulesOutMissingIcons() {
+	QFETCH(const QString, icon);
+	QFETCH(const bool, ruledOut);
+	this->indexLookupTheme();
+
+#ifdef Q_OS_LINUX
+	QCOMPARE(IconThemeIndex::instance()->rulesOut(icon), ruledOut);
+#endif
+	if (ruledOut) QVERIFY(QIcon::fromTheme(icon).isNull());
+}
+
+// Applications add icons to the user's hicolor without touching the theme's own folder.
+void TestIconTheme::noticesInstalledIcon() {
+	this->indexLookupTheme();
+	auto* index = IconThemeIndex::instance();
+	const auto folder = this->data.filePath("home/icons/hicolor/scalable/apps");
+#ifdef Q_OS_LINUX
+	QVERIFY(index->rulesOut("qs-test-new"));
+#endif
+
+	// The clock of the file system is coarse.
+	QTest::qSleep(20);
+	const auto time = std::filesystem::last_write_time(folder.toStdString());
+	QVERIFY(writeFile(folder + "/qs-test-new.svg", textSvg()));
+	// As if unpacked with its old time, or a link to another folder of the same age.
+	std::filesystem::last_write_time(folder.toStdString(), time);
+	QCoreApplication::processEvents();
+	QVERIFY(!index->rulesOut("qs-test-new"));
+	QVERIFY(!QIcon::fromTheme("qs-test-new").isNull());
+#ifdef Q_OS_LINUX
+	QVERIFY(index->rescanTimer.isActive());
+#endif
+}
+
+// Bindings on an entry look for its new icon while the entries are still being updated.
+void TestIconTheme::noticesInstalledApplication() {
+	const auto addApplication = [this](const QString& name, const QByteArray& icon) {
+		const auto entry = "[Desktop Entry]\nType=Application\nName=Test\nExec=true\nIcon=" + icon;
+		return writeFile(this->data.filePath("home/applications/" + name + ".desktop"), entry);
+	};
+
+	QVERIFY(QDir().mkpath(this->data.filePath("home/applications")));
+	QVERIFY(addApplication("qs-test-updated", "old"));
+	auto* manager = DesktopEntryManager::instance();
+	manager->scanDesktopEntries();
+	QVERIFY(QTest::qWaitFor([&] { return manager->byId("qs-test-updated") != nullptr; }));
+	auto* entry = manager->byId("qs-test-updated");
+
+	this->indexLookupTheme();
+	auto* index = IconThemeIndex::instance();
+#ifdef Q_OS_LINUX
+	QVERIFY(index->rulesOut("qs-test-app"));
+#endif
+
+	const auto icons = this->data.filePath("icons/qs-test-lookup/scalable/apps/");
+	QVERIFY(writeFile(icons + "qs-test-app.svg", textSvg()));
+	QVERIFY(addApplication("qs-test-updated", "qs-test-app"));
+	QVERIFY(addApplication("qs-test-added", "qs-test-app"));
+
+	auto ruledOut = QList<bool>();
+	const auto lookUp = [&] { ruledOut.append(index->rulesOut("qs-test-app")); };
+	QObject::connect(entry, &DesktopEntry::iconChanged, index, lookUp, Qt::SingleShotConnection);
+	QObject::connect(
+	    manager->applications(),
+	    &UntypedObjectModel::objectInsertedPost,
+	    index,
+	    lookUp,
+	    Qt::SingleShotConnection
+	);
+
+	manager->scanDesktopEntries();
+	QVERIFY(QTest::qWaitFor([&] { return ruledOut.size() == 2; }));
+	QCOMPARE(ruledOut, QList<bool>({false, false}));
 }
 
 QTEST_MAIN(TestIconTheme);

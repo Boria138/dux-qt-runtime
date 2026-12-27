@@ -35,11 +35,18 @@ private slots:
 	void recolorsDefaultSize();
 	void recolorsFallback();
 	void keepsColorOfFiles();
+	void rulesOutMissingIcons_data(); // NOLINT(readability-identifier-naming)
+	void rulesOutMissingIcons();
+	void noticesInstalledIcon();
+	void noticesInstalledApplication();
 
 private:
 	[[nodiscard]] QString folderOf(const QString& theme) const;
+	static void rescan();
+	void indexLookupTheme() const;
 	void useColorTheme() const;
 
 	QTemporaryDir data;
 	QStringList themeSearchPaths;
+	QStringList looseSearchPaths;
 };
