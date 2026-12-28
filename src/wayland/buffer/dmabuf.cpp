@@ -21,6 +21,7 @@
 #include <private/qwaylandclientbufferintegration_p.h>
 #include <private/qwaylandintegration_p.h>
 #include <qbytearray.h>
+#include <qbytearrayview.h>
 #include <qcontainerfwd.h>
 #include <qdebug.h>
 #include <qdir.h>
@@ -117,8 +118,9 @@ T eglProc(const char* name) {
 	return proc;
 }
 
-// A sync file for the commands issued so far, or -1 without EGL_ANDROID_native_fence_sync.
-int createNativeFence(EGLDisplay display) {
+} // namespace
+
+int createNativeFence() {
 	static auto* eglCreateSyncKHR = eglProc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
 	static auto* eglDestroySyncKHR = eglProc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR");
 	static auto* eglDupNativeFenceFDANDROID =
@@ -126,6 +128,7 @@ int createNativeFence(EGLDisplay display) {
 
 	if (!eglCreateSyncKHR || !eglDestroySyncKHR || !eglDupNativeFenceFDANDROID) return -1;
 
+	auto* display = eglGetCurrentDisplay();
 	auto* sync = eglCreateSyncKHR(display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
 	if (sync == EGL_NO_SYNC_KHR) return -1;
 
@@ -135,8 +138,6 @@ int createNativeFence(EGLDisplay display) {
 	eglDestroySyncKHR(display, sync);
 	return fence == EGL_NO_NATIVE_FENCE_FD_ANDROID ? -1 : fence;
 }
-
-} // namespace
 
 QDebug& operator<<(QDebug& debug, const FourCCStr& fourcc) {
 	debug << fourcc.cStr();
@@ -512,6 +513,8 @@ bool LinuxDmabufManager::initRenderFormatsEgl(EGLDisplay display) {
 	}
 
 	this->targetFormats = this->renderFormats;
+	const auto extensions = QByteArrayView(eglQueryString(display, EGL_EXTENSIONS));
+	this->nativeFences = extensions.contains("EGL_ANDROID_native_fence_sync");
 	return true;
 }
 
@@ -930,6 +933,7 @@ WlBuffer* LinuxDmabufManager::createDmabuf(
 	buffer->height = height;
 	buffer->format = format;
 	buffer->renderTarget = renderTarget;
+	buffer->mCopyFences = this->nativeFences;
 
 	qCDebug(logDmabuf) << "Created dmabuf" << buffer.get();
 	return buffer.release();
@@ -1010,7 +1014,7 @@ int WlDmaBuffer::createRenderFence(QRhi* rhi) const {
 
 	rhi->makeThreadLocalNativeContextCurrent();
 	auto* display = eglGetCurrentDisplay();
-	const auto fence = createNativeFence(display);
+	const auto fence = createNativeFence();
 	if (fence != -1) return fence;
 
 	// Without a sync file the wait happens here. QRhiGles2::finish() does nothing outside a
