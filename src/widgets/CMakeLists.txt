@@ -46,7 +46,7 @@ qt6_add_shaders(quickshell-widgets "widgets-cliprect-ub"
 
 qs_module_pch(quickshell-widgets)
 
-target_link_libraries(quickshell-widgets PRIVATE Qt::Quick)
+target_link_libraries(quickshell-widgets PRIVATE Qt::Quick Qt::GuiPrivate)
 target_link_libraries(quickshell PRIVATE quickshell-widgetsplugin)
 
 if (BUILD_TESTING)
