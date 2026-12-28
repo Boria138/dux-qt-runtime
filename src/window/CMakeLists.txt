@@ -16,6 +16,12 @@ set_source_files_properties(curvestroke.cpp PROPERTIES
 	COMPILE_DEFINITIONS QT_USE_QSTRINGBUILDER
 )
 
+# Its plugin is registered from inside the library.
+set_source_files_properties(glyphcache.cpp PROPERTIES
+	SKIP_PRECOMPILE_HEADERS ON
+	COMPILE_DEFINITIONS QT_STATICPLUGIN
+)
+
 qt_add_qml_module(quickshell-window
 	URI Quickshell._Window
 	VERSION 0.1

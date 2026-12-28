@@ -25,6 +25,11 @@ bool supported() {
 		return false;
 	}
 
+	if (!usesDefaultRenderer()) {
+		qCInfo(logRenderControl) << "Render control is unavailable with another scene graph backend.";
+		return false;
+	}
+
 	const auto api = QQuickWindow::graphicsApi();
 	if (api != QSGRendererInterface::OpenGL && api != QSGRendererInterface::Vulkan) {
 		qCInfo(logRenderControl) << "Render control requires OpenGL or Vulkan.";
@@ -44,9 +49,7 @@ bool supported() {
 // Windows without a render control stay on Qt's render loop, which needs its own animation driver.
 void WindowRenderControl::setEnabled(bool enabled) {
 	ENABLED = enabled && supported();
-	if (!ENABLED) return;
-	qs::core::FrameAnimationDriver::install();
-	installGlyphCache();
+	if (ENABLED) qs::core::FrameAnimationDriver::install();
 }
 
 bool WindowRenderControl::enabled() { return ENABLED; }
