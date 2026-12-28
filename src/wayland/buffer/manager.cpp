@@ -88,6 +88,8 @@ bool WlBufferManager::initWithoutWindow() {
 	return !this->p->mRenderFormatsFailed;
 }
 
+bool WlBufferManager::softwareRendering() const { return this->p->dmabuf.softwareRendering(); }
+
 bool WlBufferManager::isReady() const {
 	return this->p->mDmabufFormatsReady && this->p->mRenderFormatsReady;
 }

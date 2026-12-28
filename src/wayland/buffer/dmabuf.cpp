@@ -20,6 +20,7 @@
 #include <private/qrhivulkan_p.h>
 #include <private/qwaylandclientbufferintegration_p.h>
 #include <private/qwaylandintegration_p.h>
+#include <qbytearray.h>
 #include <qcontainerfwd.h>
 #include <qdebug.h>
 #include <qdir.h>
@@ -432,6 +433,12 @@ bool LinuxDmabufManager::initRenderFormatsEgl(EGLDisplay display) {
 	} else if (const auto* primaryNode = eglQueryDeviceStringEXT(dev, EGL_DRM_DEVICE_FILE_EXT)) {
 		this->renderNode = primaryNode;
 	} else {
+		const auto extensions = QByteArray(eglQueryDeviceStringEXT(dev, EGL_EXTENSIONS)).split(' ');
+		this->software = extensions.contains("EGL_MESA_device_software");
+		if (this->software) {
+			qCInfo(logDmabuf) << "The renderer is software and has no render device.";
+			return false;
+		}
 		qCCritical(logDmabuf) << "Failed to find render device: no render or primary node found.";
 		return false;
 	}

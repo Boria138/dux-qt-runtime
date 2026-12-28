@@ -248,6 +248,7 @@ public:
 
 	bool initRenderFormats(QQuickWindow* window);
 	bool initRenderFormatsFromPlatformDisplay();
+	[[nodiscard]] bool softwareRendering() const { return this->software; }
 
 private:
 	bool initRenderFormatsGl(QQuickWindow* window);
@@ -262,6 +263,7 @@ private:
 	// Subset of renderFormats for WlBufferRequest::dmabuf::renderTarget.
 	LinuxDmabufFormatSelection targetFormats;
 	std::string renderNode;
+	bool software = false;
 	QList<LinuxDmabufTranche> tranches;
 	QList<std::weak_ptr<GbmDevice>> gbmDevices;
 	WlBufferManagerPrivate* manager;

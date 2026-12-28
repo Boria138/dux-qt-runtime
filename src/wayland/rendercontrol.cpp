@@ -53,6 +53,7 @@
 #include <qtenvironmentvariables.h>
 #include <qtmetamacros.h>
 #include <qtypes.h>
+#include <qvarlengtharray.h>
 #include <rhi/qrhi.h>
 #include <unistd.h>
 #include <wayland-client-protocol.h>
@@ -65,6 +66,7 @@
 #include "../window/rendercontrol.hpp"
 #include "buffer/manager.hpp"
 #include "buffer/shm.hpp"
+#include "framecontents.hpp"
 #include "presentation.hpp"
 #include "renderthread.hpp"
 
@@ -93,6 +95,11 @@ QS_LOGGING_CATEGORY(logFrame, "quickshell.wayland.rendercontrol.frame", QtWarnin
 bool frameTracingEnabled() {
 	static const bool enabled = qEnvironmentVariableIsSet("QS_FRAME_TRACE");
 	return enabled;
+}
+
+qint64 refreshInterval(const QScreen* screen) {
+	const auto rate = screen && screen->refreshRate() > 0 ? screen->refreshRate() : 60;
+	return static_cast<qint64>(1e9 / rate);
 }
 
 // Borrow the wl_buffer for one commit; SurfaceBufferPool owns it and handles releases.
@@ -198,7 +205,12 @@ QList<QQuickItem*> itemsOutsideScene(QQuickWindow* window) {
 
 qs::window::WindowRenderControl* createRenderControl() { return new WaylandRenderControl(); }
 
-bool usable() { return buffer::WlBufferManager::instance()->initWithoutWindow(); }
+// Software renderers get here without dmabufs too: their frames are in memory already, and
+// SurfaceBufferPool copies them into shm buffers as EGL would.
+bool usable() {
+	auto* manager = buffer::WlBufferManager::instance();
+	return manager->initWithoutWindow() || manager->softwareRendering();
+}
 
 void install() {
 	if (qEnvironmentVariableIsSet("QS_DISABLE_DMABUF")) {
@@ -236,7 +248,17 @@ struct SceneClip {
 	QSGClipNode scene;
 };
 
-SurfaceBuffer::~SurfaceBuffer() { this->pool->control->releaseBuffer(this); }
+void SurfaceTarget::release() {
+	this->renderTarget.reset();
+	this->partialTarget.reset();
+	this->partialPass.reset();
+	this->renderPass.reset();
+	this->depthStencil.reset();
+	this->texture.reset();
+	this->import.reset();
+}
+
+SurfaceBuffer::~SurfaceBuffer() { this->pool->control->releaseTarget(this); }
 
 const wl_buffer_listener SurfaceBufferPool::LISTENER = {.release = &SurfaceBufferPool::onRelease};
 
@@ -269,7 +291,15 @@ SurfaceBuffer* SurfaceBufferPool::acquire(QSize size, bool alpha) {
 void SurfaceBufferPool::clear() {
 	this->current = nullptr;
 	this->buffers.clear();
+	this->releaseShared();
 	this->control->releaseDepthStencil(this->depthStencil);
+}
+
+bool SurfaceBufferPool::releaseShared() {
+	if (!this->shared.texture) return false;
+	this->control->releaseTarget(&this->shared);
+	this->shared.stale.reset();
+	return true;
 }
 
 bool SurfaceBufferPool::trim() {
@@ -278,12 +308,14 @@ bool SurfaceBufferPool::trim() {
 	};
 	auto released = std::erase_if(this->buffers, idle) != 0;
 
-	// prepare() builds these again; the pixels and their stale region stay with the buffer.
+	// prepare() builds these again; the pixels and their stale region stay with a dmabuf.
 	for (const auto& buffer: this->buffers) {
 		if (!buffer->renderTarget) continue;
-		this->control->releaseBuffer(buffer.get());
+		this->control->releaseTarget(buffer.get());
 		released = true;
 	}
+
+	if (this->releaseShared()) released = true;
 
 	if (this->depthStencil) {
 		this->control->releaseDepthStencil(this->depthStencil);
@@ -340,25 +372,34 @@ SurfaceBuffer* SurfaceBufferPool::create(QSize size, bool alpha) {
 bool SurfaceBufferPool::prepare(
     QQuickWindow* window,
     QRhi* rhi,
+    QRhiCommandBuffer* commands,
     SurfaceBuffer* buffer,
     bool partial
 ) {
-	if (buffer->renderTarget) return true;
+	auto* target = this->target(buffer);
+	if (target->renderTarget && target->matches(*buffer)) return true;
 	const auto size = buffer->size;
 
 	if (buffer->shm) {
-		const auto flags = QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource;
-		buffer->texture.reset(rhi->newTexture(QRhiTexture::RGBA8, size, 1, flags));
-		if (!buffer->texture->create()) return false;
+		target->release();
+		target->size = size;
+		target->alpha = buffer->alpha;
+		target->stale.reset();
+		target->texture = buffer::shm::WlShmTarget::createReadable(rhi, commands, size);
+		if (!target->texture) {
+			const auto flags = QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource;
+			target->texture.reset(rhi->newTexture(QRhiTexture::RGBA8, size, 1, flags));
+			if (!target->texture->create()) return false;
+		}
 	} else {
-		buffer->import.reset(buffer->buffer->createQsgTexture(window));
-		if (!buffer->import) return false;
+		target->import.reset(buffer->buffer->createQsgTexture(window));
+		if (!target->import) return false;
 
 		// The image's own format: QRhiVulkan creates the view with it.
-		auto* imported = buffer->import->texture()->rhiTexture();
+		auto* imported = target->import->texture()->rhiTexture();
 		const auto native = imported->nativeTexture();
-		buffer->texture.reset(rhi->newTexture(imported->format(), size, 1, QRhiTexture::RenderTarget));
-		if (!buffer->texture->createFrom({.object = native.object, .layout = 0})) return false;
+		target->texture.reset(rhi->newTexture(imported->format(), size, 1, QRhiTexture::RenderTarget));
+		if (!target->texture->createFrom({.object = native.object, .layout = 0})) return false;
 	}
 
 	if (!this->depthStencil || this->depthStencil->pixelSize() != size) {
@@ -369,33 +410,36 @@ bool SurfaceBufferPool::prepare(
 		}
 	}
 
-	buffer->depthStencil = this->depthStencil;
+	target->depthStencil = this->depthStencil;
 
-	auto description = QRhiTextureRenderTargetDescription(QRhiColorAttachment(buffer->texture.get()));
-	description.setDepthStencilBuffer(buffer->depthStencil.get());
-	buffer->renderTarget.reset(rhi->newTextureRenderTarget(description));
-	buffer->renderPass.reset(buffer->renderTarget->newCompatibleRenderPassDescriptor());
-	buffer->renderTarget->setRenderPassDescriptor(buffer->renderPass.get());
-	if (!buffer->renderTarget->create()) {
-		buffer->renderTarget.reset();
+	auto description = QRhiTextureRenderTargetDescription(QRhiColorAttachment(target->texture.get()));
+	description.setDepthStencilBuffer(target->depthStencil.get());
+	target->renderTarget.reset(rhi->newTextureRenderTarget(description));
+	target->renderPass.reset(target->renderTarget->newCompatibleRenderPassDescriptor());
+	target->renderTarget->setRenderPassDescriptor(target->renderPass.get());
+	if (!target->renderTarget->create()) {
+		target->renderTarget.reset();
 		return false;
 	}
 
-	if (!partial || buffer->shm) return true;
+	if (!partial) return true;
 	const auto preserve = QRhiTextureRenderTarget::PreserveColorContents;
-	buffer->partialTarget.reset(rhi->newTextureRenderTarget(description, preserve));
-	buffer->partialPass.reset(buffer->partialTarget->newCompatibleRenderPassDescriptor());
-	buffer->partialTarget->setRenderPassDescriptor(buffer->partialPass.get());
-	if (!buffer->partialTarget->create()) buffer->partialTarget.reset();
+	target->partialTarget.reset(rhi->newTextureRenderTarget(description, preserve));
+	target->partialPass.reset(target->partialTarget->newCompatibleRenderPassDescriptor());
+	target->partialTarget->setRenderPassDescriptor(target->partialPass.get());
+	if (!target->partialTarget->create()) target->partialTarget.reset();
 	return true;
 }
 
-void SurfaceBufferPool::drawn(SurfaceBuffer* buffer, const std::optional<QRegion>& changed) {
-	for (const auto& other: this->buffers) {
-		if (other.get() == buffer) other->stale = QRegion();
-		else if (!changed) other->stale.reset();
-		else if (other->stale) *other->stale += *changed;
-	}
+void SurfaceBufferPool::drawn(SurfaceBuffer* buffer, const std::optional<QRect>& changed) {
+	QVarLengthArray<FrameContents*, MAX_BUFFERS + 1> all = {&this->shared};
+	for (const auto& other: this->buffers) all.append(other.get());
+	FrameContents::complete(all, {this->target(buffer), buffer}, changed);
+}
+
+void SurfaceBufferPool::failed(SurfaceBuffer* buffer) {
+	this->target(buffer)->stale.reset();
+	buffer->stale.reset();
 }
 
 WaylandRenderControl::WaylandRenderControl(): pool(this) {
@@ -550,18 +594,12 @@ void WaylandRenderControl::releaseScene(const QList<QQuickItem*>& outsideItems) 
 	RenderThread::recycle(std::move(this->renderThread));
 }
 
-void WaylandRenderControl::releaseBuffer(SurfaceBuffer* buffer) {
+void WaylandRenderControl::releaseTarget(SurfaceTarget* target) {
 	if (!this->renderThread) return;
-	this->renderThread->invoke([this, buffer] {
+	this->renderThread->invoke([this, target] {
 		// WlDmaBufferQSGTexture's destructor needs the current context.
 		if (this->rhi) this->rhi->makeThreadLocalNativeContextCurrent();
-		buffer->renderTarget.reset();
-		buffer->partialTarget.reset();
-		buffer->partialPass.reset();
-		buffer->renderPass.reset();
-		buffer->depthStencil.reset();
-		buffer->texture.reset();
-		buffer->import.reset();
+		target->release();
 	});
 }
 
@@ -645,11 +683,13 @@ bool WaylandRenderControl::eventFilter(QObject* watched, QEvent* event) {
 		break;
 	case QEvent::UpdateRequest:
 		this->awaitingSince = 0;
+		this->callbackOwed = false;
 		this->queueFrame();
 		break;
 	case QEvent::Expose:
 		if (!this->window()->isExposed()) {
 			this->presented = false;
+			this->callbackOwed = false;
 			this->firstFrameTurns = 0;
 			// Queued, since another window may be polishing and about to draw.
 			if (std::exchange(this->awaitingSince, 0)) queueCommitHeldFrames();
@@ -856,6 +896,8 @@ void WaylandRenderControl::renderFrame() {
 	this->frameRequested = false;
 	frame->drawing = true;
 	frame->screen = this->window()->screen();
+	// Not looked up once it is drawn, when the screen may be gone.
+	if (frame->buffer->shm) frame->due = PresentationTracker::now() + refreshInterval(frame->screen);
 	++screenSync(frame->screen).drawing;
 	const auto acknowledge = std::exchange(this->damagePresented, false);
 	// Only the first frame after a commit ends a callback chain; retrying later ones would poll.
@@ -918,16 +960,11 @@ bool WaylandRenderControl::attachClip() {
 }
 
 QRect WaylandRenderControl::clipRect(const Frame& frame, const QRegion& changed) {
-	const auto* buffer = frame.buffer;
-	if (!buffer->stale || !buffer->partialTarget) return {};
+	const auto* target = this->pool.target(frame.buffer);
+	if (!target->partialTarget) return {};
 	// The fill writes premultiplied color, the clear it replaces the color as it is.
 	if (frame.color.alpha() != 255 && frame.color.rgba() != 0) return {};
-
-	const auto clip = (changed + *buffer->stale).boundingRect();
-	// Heuristic: a clip over most of the buffer is drawn whole.
-	const auto area = static_cast<qint64>(clip.width()) * clip.height();
-	const auto whole = static_cast<qint64>(buffer->size.width()) * buffer->size.height();
-	return area * 2 > whole ? QRect() : clip;
+	return target->repaintArea(changed.boundingRect());
 }
 
 // The renderer reads the clip rects while it prepares the pass, so they need no dirty marks,
@@ -963,7 +1000,7 @@ void WaylandRenderControl::frameDrawn(const Frame& frame, bool tracked) {
 	const auto size = frame.buffer->size;
 	std::optional<QRegion> changed;
 	if (tracked && frame.damage) changed = scaledRegion(*frame.damage, frame.pixelRatio, size);
-	this->pool.drawn(frame.buffer, changed);
+	this->pool.drawn(frame.buffer, changed ? std::optional(changed->boundingRect()) : std::nullopt);
 	if (frame.clip.isEmpty()) return;
 
 	const auto unpainted = changed.value_or(QRect(QPoint(), size)) - frame.clip;
@@ -984,7 +1021,8 @@ void WaylandRenderControl::drawFrame(Frame& frame) {
 		if (readbackQueued) frame.failed = !copyReadback(this->readback, frame.buffer->shm->image());
 		// Collect changes made during render; WindowDamageTracker::sync() forces full damage with margins.
 		frame.damage = this->tracker ? this->tracker->damage() : std::nullopt;
-		if (frame.rendered && !frame.failed) this->frameDrawn(frame, tracked);
+		if (frame.rendered && frame.failed) this->pool.failed(frame.buffer);
+		else if (frame.rendered) this->frameDrawn(frame, tracked);
 		frame.pendingDamage = this->tracker && this->tracker->pendingDamageAfterPresent();
 		frame.renderNs = timer.nsecsElapsed();
 	});
@@ -995,13 +1033,15 @@ void WaylandRenderControl::drawFrame(Frame& frame) {
 	              || this->tracker->pendingPreprocess();
 	if (!frame.rendered) return;
 	if (frame.decoration.isNull()) this->decoration.reset();
-	if (!this->pool.prepare(this->window(), this->rhi, frame.buffer, partial)) {
+	auto* commands = this->commandBuffer();
+	if (!this->pool.prepare(this->window(), this->rhi, commands, frame.buffer, partial)) {
 		frame.failed = true;
 		return;
 	}
+	const auto& drawn = *this->pool.target(frame.buffer);
 	auto* target = frame.decoration.isNull()
-	                 ? frame.buffer->renderTarget.get()
-	                 : this->decorationTarget(frame.contentSize, frame.buffer->texture->format());
+	                 ? drawn.renderTarget.get()
+	                 : this->decorationTarget(frame.contentSize, drawn.texture->format());
 	if (!target) {
 		frame.failed = true;
 		return;
@@ -1014,10 +1054,10 @@ void WaylandRenderControl::drawFrame(Frame& frame) {
 	       && frame.decoration.isNull();
 	if (tracked) {
 		const auto changed = scaledRegion(*frame.damage, frame.pixelRatio, frame.buffer->size);
-		frame.clip = WaylandRenderControl::clipRect(frame, changed);
+		frame.clip = this->clipRect(frame, changed);
 	}
 
-	if (!frame.clip.isEmpty()) target = frame.buffer->partialTarget.get();
+	if (!frame.clip.isEmpty()) target = drawn.partialTarget.get();
 	if (this->sceneClip) this->applyClip(frame);
 
 	auto renderTarget = QQuickRenderTarget::fromRhiRenderTarget(target);
@@ -1032,15 +1072,20 @@ void WaylandRenderControl::drawFrame(Frame& frame) {
 	if (frame.failed) return;
 
 	if (frame.buffer->shm) {
+		if (buffer::shm::WlShmTarget::readable(drawn.texture.get())) {
+			frame.buffer->shm->read(commands, drawn.texture.get(), frame.buffer->copyArea(frame.clip));
+			return;
+		}
+
 		this->readback = {};
 		auto* updates = this->rhi->nextResourceUpdateBatch();
-		updates->readBackTexture(QRhiReadbackDescription(frame.buffer->texture.get()), &this->readback);
-		this->commandBuffer()->resourceUpdate(updates);
+		updates->readBackTexture(QRhiReadbackDescription(drawn.texture.get()), &this->readback);
+		commands->resourceUpdate(updates);
 		readbackQueued = true;
 		return;
 	}
 
-	frame.buffer->import->release(this->commandBuffer(), frame.buffer->texture.get());
+	drawn.import->release(commands, drawn.texture.get());
 }
 
 void WaylandRenderControl::onFenceSignaled() {
@@ -1060,6 +1105,8 @@ void WaylandRenderControl::finishFrame(const std::shared_ptr<Frame>& frame) {
 		this->fenceNotifier.setEnabled(true);
 		return;
 	}
+
+	frame->late = frame->due && PresentationTracker::now() > frame->due;
 
 	// Windows that animate together, like a popout and its frame chrome, commit together.
 	auto& held = screenSync(frame->screen);
@@ -1090,6 +1137,9 @@ void WaylandRenderControl::completeFrame(const std::shared_ptr<Frame>& frame) {
 		return;
 	}
 
+	// A software renderer can take longer than a refresh, and waiting for the frame callback on top
+	// would cost it another one. So it draws one frame ahead of the callback, as eglSwapBuffers() lets it.
+	const auto ahead = frame->late && !this->callbackOwed;
 	auto committed = false;
 	if (frame->failed) {
 		this->repaintRequested = true;
@@ -1108,7 +1158,12 @@ void WaylandRenderControl::completeFrame(const std::shared_ptr<Frame>& frame) {
 	const auto animating = frame->animating && frame->rendered && !frame->failed;
 	const auto redraw = committed && frame->pendingDamage;
 	if (std::exchange(this->frameRequested, false) || redraw || animating) {
-		this->scheduleFrame();
+		if (committed && ahead && window->isExposed()) {
+			window->requestUpdate();
+			this->queueFrame();
+		} else {
+			this->scheduleFrame();
+		}
 		return;
 	}
 
@@ -1140,6 +1195,7 @@ bool WaylandRenderControl::commitFrame(
 	}
 
 	frame.buffer->busy = true;
+	this->callbackOwed = true;
 	this->presented = true;
 	this->frameFailing = false;
 	if (frame.revision == this->commitRevision) this->commitRequested = false;

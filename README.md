@@ -219,6 +219,9 @@ render targets and depth buffer. An `inputOnly` window frees its scene and
 device after the same time. Two seconds later the device allocates and frees a
 small texture, which is when Mesa drops the buffers it cached from those frees.
 
+Without a GPU, Mesa's software renderer draws the windows and the changed part of
+each frame is copied into shared memory.
+
 On OpenGL a frame redraws only its damaged part. Set `QS_NO_PARTIAL_REPAINT=1`
 to redraw whole frames.
 

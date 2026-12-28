@@ -139,6 +139,8 @@ public:
 	void initWindow(QQuickWindow* window);
 	// True when render formats work, or cannot be known before a window exists.
 	[[nodiscard]] bool initWithoutWindow();
+	// Whether the renderer that failed initWithoutWindow() draws on the CPU.
+	[[nodiscard]] bool softwareRendering() const;
 	[[nodiscard]] bool isReady() const;
 	[[nodiscard]] WlBuffer* createBuffer(const WlBufferRequest& request);
 

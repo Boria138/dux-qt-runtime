@@ -105,7 +105,7 @@ class QuickshellGlobal: public QObject {
 	Q_PROPERTY(QDateTime launchTime READ launchTime CONSTANT)
 	/// If windows render through the `RenderControl` pragma.
 	///
-	/// False without the pragma and where the renderer cannot draw into dmabufs. Windows then
+	/// False without the pragma and where a GPU's renderer cannot draw into dmabufs. Windows then
 	/// use Qt's render loop, which draws an @@QsWindow.inputOnly window like any other.
 	Q_PROPERTY(bool renderControl READ renderControl CONSTANT)
 	/// All currently connected screens.
