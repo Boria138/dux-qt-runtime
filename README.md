@@ -216,8 +216,8 @@ Windows with `inputOnly` use a transparent pixel scaled to the window size.
 
 A window that has not drawn for three seconds keeps one buffer and frees its
 render targets and depth buffer. An `inputOnly` window frees its scene and
-device after the same time. Two seconds later the device allocates and frees a
-small texture, which is when Mesa drops the buffers it cached from those frees.
+device after the same time. 3.5 seconds later the device allocates and frees a
+1.25 MiB texture, which is when Mesa drops the buffers it cached from those frees.
 
 Without a GPU, Mesa's software renderer draws the windows and the changed part of
 each frame is copied into shared memory.

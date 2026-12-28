@@ -84,9 +84,11 @@ bool sharingEnabled() {
 }
 
 constexpr qsizetype MAX_IDLE_THREADS = 1;
-// Past the half second Mesa keeps a freed buffer; see pb_cache_init() callers.
-constexpr auto SWEEP_DELAY = std::chrono::seconds(2);
-constexpr int SWEEP_EDGE = 64;
+// Mesa keeps a freed buffer for half a second to three, counted in whole seconds by some drivers;
+// see pb_cache_init() callers and panfrost_bo_cache_evict_stale_bos().
+constexpr auto SWEEP_DELAY = std::chrono::milliseconds(3500);
+// 1.25 MiB, since radeonsi and iris cut up to 1 MiB from a slab, which mostly skips the cache.
+constexpr auto SWEEP_SIZE = QSize(640, 512);
 // Windows destroyed while the application quits end their threads.
 bool IDLE_CLOSED = false; // NOLINT
 // Net engines the thread's font cache may gain over its size after the last flush.
@@ -339,11 +341,13 @@ void RenderThread::sweep() {
 
 	if (!this->device) return;
 
-	const auto size = QSize(SWEEP_EDGE, SWEEP_EDGE);
-	auto texture = std::unique_ptr<QRhiTexture>(this->device->newTexture(QRhiTexture::RGBA8, size));
-	if (!texture->create()) return;
+	// Vulkan drivers have no such cache, and Qt's allocator could keep a whole new block for this.
+	if (this->device->backend() != QRhi::Vulkan) {
+		auto texture =
+		    std::unique_ptr<QRhiTexture>(this->device->newTexture(QRhiTexture::RGBA8, SWEEP_SIZE));
+		if (!texture->create()) return;
+	}
 
-	texture.reset();
 	this->freeReleased();
 }
 
