@@ -143,6 +143,7 @@ public:
 	Q_DISABLE_COPY_MOVE(WaylandRenderControl);
 
 	void requestCommit() override;
+	void waitForFrame() override;
 	bool eventFilter(QObject* watched, QEvent* event) override;
 	void onBufferReleased();
 	void releaseTarget(SurfaceTarget* target);

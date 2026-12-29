@@ -27,6 +27,7 @@
 #include <qregion.h>
 #include <qsurfaceformat.h>
 #include <qtenvironmentvariables.h>
+#include <qthread.h>
 #include <qtmetamacros.h>
 #include <qtversionchecks.h>
 #include <qtypes.h>
@@ -695,6 +696,14 @@ QsQuickWindowBase::~QsQuickWindowBase() { delete this->mRenderControl; }
 
 void QsQuickWindowBase::requestCommit() {
 	if (this->mRenderControl) this->mRenderControl->requestCommit();
+}
+
+// grabToImage() connects this before afterRendering, where waiting would deadlock on its mutex.
+void QsQuickWindowBase::connectNotify(const QMetaMethod& signal) {
+	this->QQuickWindow::connectNotify(signal);
+	if (!QThread::isMainThread() || !this->mRenderControl) return;
+	if (signal != QMetaMethod::fromSignal(&QQuickWindow::beforeSynchronizing)) return;
+	this->mRenderControl->waitForFrame();
 }
 
 void QsQuickWindowBase::onSceneGraphInitialized() {

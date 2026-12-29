@@ -614,6 +614,11 @@ void WaylandRenderControl::requestCommit() {
 	this->scheduleFrame();
 }
 
+void WaylandRenderControl::waitForFrame() {
+	if (!this->frameInFlight || !this->renderThread) return;
+	this->renderThread->invoke([] {});
+}
+
 // renderFrame() syncs animation and polish changes in the current frame.
 void WaylandRenderControl::scheduleFrame() {
 	if (this->presentation && !this->requestedAt) this->requestedAt = PresentationTracker::now();
@@ -902,8 +907,11 @@ void WaylandRenderControl::renderFrame() {
 	const auto acknowledge = std::exchange(this->damagePresented, false);
 	// Only the first frame after a commit ends a callback chain; retrying later ones would poll.
 	frame->retryTick = acknowledge && tickSkipped;
+	// The GUI thread could delete a receiver while it runs, like a grabToImage() result.
+	auto* base = qobject_cast<QsQuickWindowBase*>(window);
+	const auto blocking = base && base->hasRenderReceivers();
 	timer.restart();
-	this->renderThread->submit([this, frame, acknowledge] {
+	this->renderThread->submit([this, frame, acknowledge, blocking] {
 		QElapsedTimer timer;
 		timer.start();
 		if (acknowledge && this->tracker) this->tracker->presented();
@@ -913,11 +921,12 @@ void WaylandRenderControl::renderFrame() {
 		if (!frame->failed) this->sync();
 		const auto fontsFlushed = !frame->failed && this->renderThread->syncFonts(this->window());
 		frame->syncNs = timer.nsecsElapsed();
-		this->synchronized.release();
+		if (!blocking) this->synchronized.release();
 		if (!frame->failed) {
 			this->advanceAnimators();
 			this->drawFrame(*frame);
 		}
+		if (blocking) this->synchronized.release();
 		if (fontsFlushed) this->renderThread->releaseFonts(this->window());
 		QMetaObject::invokeMethod(
 		    this,
