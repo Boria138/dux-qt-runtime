@@ -66,54 +66,64 @@ void useSingleAtlas(GlyphCache& cache);
 void growAtlas(GlyphCache& cache);
 QList<GlyphJob> takePending(GlyphCache& cache);
 
-// Only an explicit instantiation may name a private member.
+// Below, the members of the cache are parameters, as their types are private too.
+
+// QSGAreaAllocator scatters glyphs over a wide or square area, and the texture spans them all.
+// A second texture is no way out, Qt frees the wrong slots in it; see requestGlyphs().
+template <typename Allocator>
+void createAllocator(GlyphCache& cache, Allocator& allocator) {
+	if (allocator) return;
+	const auto limit = cache.maxTextureSize();
+	if (limit < ATLAS_WIDTH) return;
+	allocator = new QSGAreaAllocator(QSize(ATLAS_WIDTH, limit));
+}
+
+// Qt grows the texture by one row of glyphs at a time and uploads all of it twice each time;
+// see resizeTexture().
+template <typename Textures>
+void growTextures(GlyphCache& cache, Textures& textures) {
+	const auto limit = cache.maxTextureSize();
+	for (auto& texture: textures) {
+		const auto height = texture.size.height();
+		auto& area = texture.allocatedArea;
+		if (height <= 0 || area.height() <= height) continue;
+		const auto spare = std::min(height / 2, MAX_SPARE_BYTES / area.width());
+		area.setHeight(std::max(area.height(), std::min(height + spare, limit)));
+	}
+}
+
+template <typename Pending, typename Data>
+QList<GlyphJob> takeJobs(GlyphCache& cache, Pending& pending, Data glyphData) {
+	auto jobs = QList<GlyphJob>();
+	jobs.reserve(pending.size());
+	for (auto i = 0; i < pending.size(); ++i) {
+		const auto glyph = pending.at(i);
+		auto& data = (cache.*glyphData)(glyph);
+		const auto& coord = data.texCoord;
+		// Evicted before it was drawn.
+		if (coord.isNull()) continue;
+		// Qt drops the outline once drawn, and doesn't take it again for an evicted glyph.
+		if (data.path.isEmpty()) data.path = cache.referenceFont().pathForGlyph(glyph);
+		jobs.append({
+		    .glyph = glyph,
+		    .size =
+		        QSize(qCeil(coord.width + coord.xMargin * 2), qCeil(coord.height + coord.yMargin * 2)),
+		    .path = std::exchange(data.path, QPainterPath()),
+		});
+	}
+	pending.reset();
+	return jobs;
+}
+
+// Only an explicit instantiation may name a private member. GCC 13 rejects local variables in
+// these friends, so they only forward.
 template <auto Allocator, auto Textures, auto Pending, auto Data>
 struct PrivateAccess {
-	// QSGAreaAllocator scatters glyphs over a wide or square area, and the texture spans them all.
-	// A second texture is no way out, Qt frees the wrong slots in it; see requestGlyphs().
-	friend void useSingleAtlas(GlyphCache& cache) {
-		if (cache.*Allocator) return;
-		const auto limit = cache.maxTextureSize();
-		if (limit < ATLAS_WIDTH) return;
-		cache.*Allocator = new QSGAreaAllocator(QSize(ATLAS_WIDTH, limit));
-	}
-
-	// Qt grows the texture by one row of glyphs at a time and uploads all of it twice each time;
-	// see resizeTexture().
-	friend void growAtlas(GlyphCache& cache) {
-		const auto limit = cache.maxTextureSize();
-		for (auto& texture: cache.*Textures) {
-			const auto height = texture.size.height();
-			auto& area = texture.allocatedArea;
-			if (height <= 0 || area.height() <= height) continue;
-			const auto spare = std::min(height / 2, MAX_SPARE_BYTES / area.width());
-			area.setHeight(std::max(area.height(), std::min(height + spare, limit)));
-		}
-	}
+	friend void useSingleAtlas(GlyphCache& cache) { createAllocator(cache, cache.*Allocator); }
+	friend void growAtlas(GlyphCache& cache) { growTextures(cache, cache.*Textures); }
 
 	friend QList<GlyphJob> takePending(GlyphCache& cache) {
-		auto& pending = cache.*Pending;
-		auto jobs = QList<GlyphJob>();
-		jobs.reserve(pending.size());
-		for (auto i = 0; i < pending.size(); ++i) {
-			const auto glyph = pending.at(i);
-			auto& data = (cache.*Data)(glyph);
-			const auto& coord = data.texCoord;
-			// Evicted before it was drawn.
-			if (coord.isNull()) continue;
-			// Qt drops the outline once drawn, and doesn't take it again for an evicted glyph.
-			if (data.path.isEmpty()) data.path = cache.referenceFont().pathForGlyph(glyph);
-			jobs.append({
-			    .glyph = glyph,
-			    .size = QSize(
-			        qCeil(coord.width + coord.xMargin * 2),
-			        qCeil(coord.height + coord.yMargin * 2)
-			    ),
-			    .path = std::exchange(data.path, QPainterPath()),
-			});
-		}
-		pending.reset();
-		return jobs;
+		return takeJobs(cache, cache.*Pending, Data);
 	}
 };
 

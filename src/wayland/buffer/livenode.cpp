@@ -8,7 +8,6 @@
 
 #include <qmatrix4x4.h>
 #include <qopenglcontext.h>
-#include <qopenglext.h>
 #include <qopenglextrafunctions.h>
 #include <qpoint.h>
 #include <qquickwindow.h>
