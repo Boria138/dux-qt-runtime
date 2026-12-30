@@ -45,7 +45,9 @@
 #include <sys/mman.h>
 #include <sys/poll.h>
 #include <sys/stat.h>
+#if __has_include(<sys/sysmacros.h>)
 #include <sys/sysmacros.h>
+#endif
 #include <sys/types.h>
 #include <unistd.h>
 #include <vulkan/vulkan_core.h>
@@ -554,7 +556,7 @@ bool LinuxDmabufManager::initRenderFormatsVk(QQuickWindow* window) {
 
 	auto devDri = QDir("/dev/dri");
 	auto entries = devDri.entryList(QDir::System);
-	auto findNode = [&](uint32_t maj, uint32_t min) -> QString {
+	auto findNode = [&](int64_t maj, int64_t min) -> QString {
 		for (const QString& file: entries) {
 			auto path = devDri.filePath(file);
 			struct stat st = {};

@@ -297,7 +297,7 @@ WlBufferQSGDisplayNode::syncLive(const WlBufferSwapchain& swapchain, QQuickItem*
 	if (!this->liveNode->update(texture->texture())) return LiveSync::Shown;
 
 	// The swapchain drops the other buffer with the next capture.
-	(this->presentSecondBuffer ? this->buffer1 : this->buffer2) = {};
+	(this->presentSecondBuffer ? this->buffer1 : this->buffer2) = {nullptr, nullptr};
 	return LiveSync::Copied;
 }
 
